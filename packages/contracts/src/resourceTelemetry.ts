@@ -143,6 +143,12 @@ export const HostResourcesSnapshot = Schema.Struct({
   diskTotalBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   /** Mounted local storage volumes on the host; absent from older servers or when unreadable. */
   disks: Schema.optionalKey(Schema.Array(HostDiskSnapshot)),
+  /** Host battery charge, 0 to 100; absent on hosts without a battery or from older servers. */
+  batteryPercent: Schema.optionalKey(
+    Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  ),
+  /** Whether the host battery is charging; present with `batteryPercent`. */
+  isCharging: Schema.optionalKey(Schema.Boolean),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

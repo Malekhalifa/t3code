@@ -177,6 +177,16 @@ export function ThreadDetailsMachineLoad({
   const cpuTone = toneOf(pressure?.cpu);
   const ioTone = toneOf(pressure?.io);
   const ioDetail = gt`Some tasks are waiting for disk reads or writes.`;
+  const batteryPercent = snapshot.batteryPercent ?? null;
+  const isCharging = snapshot.isCharging === true;
+  const batteryTone: UsageTone =
+    batteryPercent === null || isCharging
+      ? null
+      : batteryPercent <= 10
+        ? "error"
+        : batteryPercent <= 20
+          ? "warning"
+          : null;
   return (
     <ThreadDetailsSection
       headingId="thread-details-machine-load-heading"
@@ -239,6 +249,31 @@ export function ThreadDetailsMachineLoad({
                 diskPressure={pressure?.disk}
                 pressureFreeBytes={pressure?.diskFreeBytes}
               />
+            }
+          />
+        ) : null}
+        {batteryPercent !== null ? (
+          <UsageRow
+            label={gt({ context: "machine load row label" })`Battery`}
+            fill={batteryPercent}
+            tone={batteryTone}
+            muted
+            value={
+              isCharging
+                ? gt`${{ percent: batteryPercent }}% · Charging`
+                : gt`${{ percent: batteryPercent }}%`
+            }
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {gt`Battery: ${{ percent: batteryPercent }}%`}
+                </span>
+                {isCharging ? (
+                  <span className="text-muted-foreground">
+                    {gt({ context: "battery is charging" })`Charging`}
+                  </span>
+                ) : null}
+              </>
             }
           />
         ) : null}

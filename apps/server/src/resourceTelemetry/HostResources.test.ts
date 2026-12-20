@@ -134,6 +134,7 @@ const unlimitedCgroup = {
 const linuxHost = (
   files: Record<string, ReadonlyArray<string>>,
   probes: ReturnType<typeof makeHostProbes> = makeHostProbes(),
+  directories: Record<string, ReadonlyArray<string>> = {},
 ) => {
   const reads = new Map<string, number>();
   return HostResources.layer.pipe(
@@ -155,6 +156,19 @@ const linuxHost = (
             const index = reads.get(path) ?? 0;
             reads.set(path, index + 1);
             return Effect.succeed(values[Math.min(index, values.length - 1)]!);
+          },
+          readDirectory: (path) => {
+            const entries = directories[path];
+            return entries === undefined
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "readDirectory",
+                    pathOrDescriptor: path,
+                  }),
+                )
+              : Effect.succeed([...entries]);
           },
         }),
         Layer.succeed(HostProcess.Platform, "linux"),
@@ -248,6 +262,37 @@ describe("HostResources.layer", () => {
       assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.25, 1e-9);
       assert.strictEqual(snapshot.availableMemoryBytes, 2 * GiB);
     }).pipe(Effect.provide(linuxHost(unlimitedCgroup, makeHostProbes({ busy: 0.25 })))),
+  );
+
+  it.effect("reports a Linux battery's charge and charging state", () =>
+    Effect.gen(function* () {
+      const snapshot = yield* read;
+
+      assert.strictEqual(snapshot.batteryPercent, 73);
+      assert.strictEqual(snapshot.isCharging, true);
+    }).pipe(
+      Effect.provide(
+        linuxHost(
+          {
+            ...unlimitedCgroup,
+            "/sys/class/power_supply/BAT0/type": ["Battery\n"],
+            "/sys/class/power_supply/BAT0/capacity": ["73\n"],
+            "/sys/class/power_supply/BAT0/status": ["Charging\n"],
+          },
+          makeHostProbes(),
+          { "/sys/class/power_supply": ["AC", "BAT0"] },
+        ),
+      ),
+    ),
+  );
+
+  it.effect("omits battery fields when the host has no battery", () =>
+    Effect.gen(function* () {
+      const snapshot = yield* read;
+
+      assert.isFalse("batteryPercent" in snapshot);
+      assert.isFalse("isCharging" in snapshot);
+    }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
   );
 
   it.effect("reports deduplicated local storage disks sorted with symlinked T3 storage first", () =>
@@ -463,13 +508,13 @@ describe("HostResources.layer", () => {
           ),
         );
         yield* read.pipe(Effect.provide(winLayer));
-        expect(commands).toEqual([
-          String.raw`D:\WinSys\System32\WindowsPowerShell\v1.0\powershell.exe`,
-        ]);
+        const powerShell = String.raw`D:\WinSys\System32\WindowsPowerShell\v1.0\powershell.exe`;
+        // Battery and drive discovery both invoke PowerShell by its absolute system path.
+        expect(commands).toEqual([powerShell, powerShell]);
       }),
   );
 
-  it.effect("discovers Windows fixed drives via native worker without spawning PowerShell", () =>
+  it.effect("discovers Windows fixed drives via native worker", () =>
     Effect.gen(function* () {
       const config = yield* Config.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
@@ -540,7 +585,10 @@ module.exports = {
         ),
       );
       const snapshot = yield* read.pipe(Effect.provide(winLayer));
-      expect(commands).toEqual([]);
+      // Only the battery probe falls back to PowerShell; drive discovery used the native worker.
+      expect(commands).toEqual([
+        String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+      ]);
       expect(snapshot.disks).toEqual([
         {
           mount: "C:\\",
@@ -604,6 +652,51 @@ describe("host mount parsers", () => {
       { mount: "/", isT3Storage: true },
       { mount: "/Volumes/Samsung T7", label: "Samsung T7", isT3Storage: true },
     ]);
+  });
+});
+
+describe("battery parsers", () => {
+  it("reads charging and discharging macOS batteries, and none on desktops", () => {
+    expect(
+      HostResources.parseDarwinBattery(
+        "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=25296995)\t37%; discharging; 0:48 remaining present: true\n",
+      ),
+    ).toEqual({ batteryPercent: 37, isCharging: false });
+    expect(
+      HostResources.parseDarwinBattery(
+        "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t82%; charging; 0:20 remaining present: true\n",
+      ),
+    ).toEqual({ batteryPercent: 82, isCharging: true });
+    expect(HostResources.parseDarwinBattery("Now drawing from 'AC Power'\n")).toBeNull();
+  });
+
+  it("maps Windows Win32_Battery statuses to charging state", () => {
+    for (const status of [6, 7, 8, 9]) {
+      expect(HostResources.parseWindowsBattery(`85;${status}\n`)).toEqual({
+        batteryPercent: 85,
+        isCharging: true,
+      });
+    }
+    for (const status of [1, 2, 3, 11]) {
+      expect(HostResources.parseWindowsBattery(`42;${status}\n`)).toEqual({
+        batteryPercent: 42,
+        isCharging: false,
+      });
+    }
+    expect(HostResources.parseWindowsBattery("")).toBeNull();
+  });
+
+  it("reads Linux capacity and status", () => {
+    expect(HostResources.parseLinuxBattery("73\n", "Charging\n")).toEqual({
+      batteryPercent: 73,
+      isCharging: true,
+    });
+    expect(HostResources.parseLinuxBattery("50\n", "Discharging\n")).toEqual({
+      batteryPercent: 50,
+      isCharging: false,
+    });
+    expect(HostResources.parseLinuxBattery("101\n", "Charging\n")).toBeNull();
+    expect(HostResources.parseLinuxBattery("", "")).toBeNull();
   });
 });
 
