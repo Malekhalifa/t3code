@@ -1,6 +1,8 @@
 import {
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type UsageLimitSourceSnapshot,
@@ -8,7 +10,12 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
+import {
+  poolSources,
+  resolveThreadDetailsLimits,
+  resolveThreadUsageProviders,
+  type ThreadUsageSubagent,
+} from "./ThreadDetailsUsage.logic";
 
 const now = Date.parse("2026-10-30T12:00:00.000Z");
 const checkedAt = "2026-10-30T11:59:00.000Z";
@@ -123,5 +130,60 @@ describe("resolveThreadDetailsLimits", () => {
       kind: "pool",
       rows: [{ label: "Session", left: 70, accounts: 1, from: { hubs: ["Hub"], signedIn: false } }],
     });
+  });
+});
+
+describe("resolveThreadUsageProviders", () => {
+  const codexInstance = ProviderInstanceId.make("codex");
+  const opencode = ProviderInstanceId.make("opencode");
+  const worker = (overrides: Partial<ThreadUsageSubagent>): ThreadUsageSubagent => ({
+    providerInstanceId: opencode,
+    model: "kimi",
+    ...overrides,
+  });
+
+  it("keeps only the thread's provider without worker sessions", () => {
+    expect(resolveThreadUsageProviders(instanceId, "claude-opus-5-5", [])).toEqual([
+      { providerInstanceId: instanceId, model: "claude-opus-5-5" },
+    ]);
+  });
+
+  it("adds worker providers after the active one and ignores subagents on the same provider", () => {
+    expect(
+      resolveThreadUsageProviders(instanceId, "claude-opus-5-5", [
+        { providerInstanceId: instanceId, model: "claude-opus-5-5" },
+        {
+          providerInstanceId: codexInstance,
+          model: "gpt-5.6-sol",
+          executedModel: "gpt-5.6-sol-fast",
+        },
+        worker({ model: null, modelSelection: { instanceId: opencode, model: "kimi-k3" } }),
+      ]),
+    ).toEqual([
+      { providerInstanceId: instanceId, model: "claude-opus-5-5" },
+      { providerInstanceId: codex, model: "gpt-5.6-sol-fast" },
+      { providerInstanceId: opencode, model: "kimi-k3" },
+    ]);
+  });
+
+  it("dedupes repeated worker providers and skips remote children", () => {
+    expect(
+      resolveThreadUsageProviders(instanceId, "claude-opus-5-5", [
+        worker({ model: "kimi-a" }),
+        worker({ model: "kimi-b" }),
+        {
+          providerInstanceId: codexInstance,
+          model: "gpt-5.6-sol",
+          remoteChild: {
+            environmentId: EnvironmentId.make("linked"),
+            threadId: ThreadId.make("child"),
+            label: "Linked",
+          },
+        },
+      ]),
+    ).toEqual([
+      { providerInstanceId: instanceId, model: "claude-opus-5-5" },
+      { providerInstanceId: opencode, model: "kimi-a" },
+    ]);
   });
 });

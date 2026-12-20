@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  type OrchestrationV2Subagent,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUsageLimits,
@@ -16,6 +17,41 @@ import {
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+
+export type ThreadUsageSubagent = Pick<
+  OrchestrationV2Subagent,
+  "providerInstanceId" | "model" | "modelSelection" | "executedModel" | "remoteChild"
+>;
+
+export interface ThreadUsageProvider {
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly model: string | null;
+}
+
+/** The thread's provider first, then each provider that ran a local child or worker. */
+export function resolveThreadUsageProviders(
+  providerInstanceId: ProviderInstanceId | null,
+  model: string | null,
+  subagents: ReadonlyArray<ThreadUsageSubagent>,
+): ReadonlyArray<ThreadUsageProvider> {
+  const providers: Array<ThreadUsageProvider> = [];
+  const seen = new Set<ProviderInstanceId>();
+  if (providerInstanceId !== null) {
+    providers.push({ providerInstanceId, model });
+    seen.add(providerInstanceId);
+  }
+  for (const subagent of subagents) {
+    // Remote children spend limits in their linked environment, whose usage sources this panel lacks.
+    if (subagent.remoteChild !== undefined) continue;
+    if (seen.has(subagent.providerInstanceId)) continue;
+    seen.add(subagent.providerInstanceId);
+    providers.push({
+      providerInstanceId: subagent.providerInstanceId,
+      model: subagent.executedModel ?? subagent.model ?? subagent.modelSelection?.model ?? null,
+    });
+  }
+  return providers;
+}
 
 export type ThreadDetailsLimits =
   | { readonly kind: "instance"; readonly limits: ServerProviderUsageLimits }

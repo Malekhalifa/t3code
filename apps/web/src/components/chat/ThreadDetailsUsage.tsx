@@ -52,6 +52,8 @@ import {
   poolSources,
   resolveThreadDetailsLimits,
   resolveThreadHttpQuotas,
+  resolveThreadUsageProviders,
+  type ThreadUsageSubagent,
 } from "./ThreadDetailsUsage.logic";
 
 const LegacyCollapsedLimitGroups = Schema.Array(Schema.String);
@@ -72,6 +74,7 @@ export interface ThreadDetailsUsageInput {
   readonly model: string | null;
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  readonly subagents: ReadonlyArray<ThreadUsageSubagent>;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -91,6 +94,7 @@ export function ThreadDetailsUsage({
   providerInstanceId,
   model,
   sources,
+  subagents,
   cwd,
 }: Omit<ThreadDetailsUsageInput, "contextWindow"> & {
   readonly environmentId: EnvironmentId;
@@ -106,32 +110,69 @@ export function ThreadDetailsUsage({
   const limitsRef = useRef<HTMLDivElement>(null);
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
-  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
-
-  const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
-  const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
-  const notice = limits && limitsNotice(limits, m);
-  const windows =
-    resolved?.kind === "pool" ? resolved.windows : notice ? [] : (limits?.windows ?? []);
-  const rows = [
+  const entries = resolveThreadUsageProviders(providerInstanceId, model, subagents).flatMap(
+    (source) => {
+      const isActive = source.providerInstanceId === providerInstanceId;
+      const provider = providers.find((entry) => entry.instanceId === source.providerInstanceId);
+      if (!isActive && provider === undefined) return [];
+      const resolved = resolveThreadDetailsLimits(
+        source.providerInstanceId,
+        source.model,
+        providers,
+        sources,
+        now,
+      );
+      const quotas = resolveThreadHttpQuotas(source.providerInstanceId, sources);
+      const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
+      const notice = limits && limitsNotice(limits, m);
+      const windows =
+        resolved?.kind === "pool" ? resolved.windows : notice ? [] : (limits?.windows ?? []);
+      // Worker providers with nothing readable add noise; the active provider keeps its notice/setup.
+      if (!isActive && windows.length === 0 && quotas.length === 0) return [];
+      return [
+        {
+          providerInstanceId: source.providerInstanceId,
+          provider,
+          isActive,
+          resolved,
+          limits,
+          notice,
+          windows,
+          quotas,
+        },
+      ];
+    },
+  );
+  const active = entries.find((entry) => entry.isActive);
+  const rows = entries.flatMap(({ providerInstanceId: sourceId, provider, windows, quotas }) => [
     ...windows.map((window) => ({
-      key: `${window.kind}:${window.id}`,
+      key: `${sourceId}:${window.kind}:${window.id}`,
       window,
       accountLabel: undefined,
       driver: "members" in window ? window.members[0]?.account.driver : provider?.driver,
+      providerInstanceId: sourceId,
     })),
-    ...quotas.map((quota) => ({ ...quota, driver: provider?.driver })),
-  ];
+    ...quotas.map((quota) => ({
+      ...quota,
+      key: `${sourceId}:${quota.key}`,
+      driver: provider?.driver,
+      providerInstanceId: sourceId,
+    })),
+  ]);
   const groups = Object.entries(
-    groupBy(rows, ({ driver, accountLabel }) => JSON.stringify([driver, accountLabel])),
+    groupBy(rows, ({ driver, accountLabel, providerInstanceId: sourceId }) =>
+      JSON.stringify(
+        sourceId === providerInstanceId ? [driver, accountLabel] : [driver, accountLabel, sourceId],
+      ),
+    ),
   ).map(([key, group]) => {
     const limits = group.map(({ key, window }) => ({
       key,
       reading: limitReading(window, now, showUsed),
     }));
     // Only native Claude windows use seven_day to distinguish the general allowance.
-    const { driver, accountLabel } = group[0];
+    const { driver, accountLabel, providerInstanceId: sourceId } = group[0];
+    const provider = providers.find((entry) => entry.instanceId === sourceId);
     const weeklyLimits = limits.filter(
       ({ reading }) =>
         reading.window.kind === "weekly" &&
@@ -139,7 +180,7 @@ export function ThreadDetailsUsage({
           driver !== "claudeAgent" ||
           reading.window.id === "seven_day"),
     );
-    return { key, group, limits, weeklyLimits };
+    return { key, group, limits, weeklyLimits, provider };
   });
   const [saved, setCollapsed] = useLocalStorage(
     `t3code:thread-details:collapsed-limits:${JSON.stringify([environmentId, providerInstanceId])}`,
@@ -155,7 +196,14 @@ export function ThreadDetailsUsage({
     ]);
   }
   const collapsed = collapsedGroups(saved);
-  if (!resolved && quotas.length === 0) return null;
+  const activeLimits = active?.limits;
+  const activeNotice = active?.notice;
+  const activeQuotas = active?.quotas ?? [];
+  if (
+    (active === undefined || (active.resolved === null && activeQuotas.length === 0)) &&
+    groups.length === 0
+  )
+    return null;
 
   return (
     <ThreadDetailsSection
@@ -163,31 +211,31 @@ export function ThreadDetailsUsage({
       title={gt`Usage limits`}
       showHeading={false}
       data-thread-details-compact-rows={
-        limits?.needsUsageAccess || rows.length === 0 ? true : undefined
+        activeLimits?.needsUsageAccess || rows.length === 0 ? true : undefined
       }
     >
       <div
         ref={limitsRef}
         className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs"
       >
-        {limits?.needsUsageAccess && providerInstanceId !== null ? (
+        {activeLimits?.needsUsageAccess && providerInstanceId !== null ? (
           <UsageAccessRow
             environmentId={environmentId}
             instanceId={providerInstanceId}
             providers={providers}
           />
-        ) : notice && quotas.length === 0 ? (
+        ) : activeNotice && activeQuotas.length === 0 ? (
           <UsageRow
             label={gt({ context: "usage limits row label" })`Limits`}
             fill={null}
             tone={null}
             value={gt`Unavailable`}
-            description={[notice]}
-            tooltip={<span className="text-foreground">{notice}</span>}
+            description={[activeNotice]}
+            tooltip={<span className="text-foreground">{activeNotice}</span>}
             opensUsage
           />
         ) : null}
-        {groups.map(({ key, group, limits, weeklyLimits }) => {
+        {groups.map(({ key, group, limits, weeklyLimits, provider }) => {
           const { driver, accountLabel, window: first } = group[0];
           const pool = "members" in first ? first : null;
           const label =
