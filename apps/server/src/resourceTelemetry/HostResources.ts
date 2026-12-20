@@ -28,6 +28,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
@@ -663,6 +664,52 @@ function parseWindowsDrives(
   return buildWindowsMounts(drives, t3Dirs);
 }
 
+export interface HostBatteryReading {
+  readonly batteryPercent: number;
+  readonly isCharging: boolean;
+}
+
+const CHARGING_BATTERY_STATUSES = new Set([6, 7, 8, 9]);
+
+/** Battery charge from macOS `pmset -g batt` output. */
+export function parseDarwinBattery(output: string): HostBatteryReading | null {
+  const line = output.split(/\r?\n/).find((entry) => entry.includes("InternalBattery"));
+  const match = line === undefined ? null : /(\d{1,3})%;\s*([^;\n]+)/.exec(line);
+  if (!match) return null;
+  const percent = Number(match[1]);
+  if (percent > 100) return null;
+  const status = match[2]!.trim().toLowerCase();
+  return {
+    batteryPercent: percent,
+    isCharging: status === "charging" || status === "finishing charge",
+  };
+}
+
+/** Battery charge from Linux sysfs (`/sys/class/power_supply` `capacity` and `status`). */
+export function parseLinuxBattery(capacity: string, status: string): HostBatteryReading | null {
+  const match = /^\s*(\d{1,3})\s*$/.exec(capacity);
+  if (!match) return null;
+  const percent = Number(match[1]);
+  if (percent > 100) return null;
+  return { batteryPercent: percent, isCharging: status.trim().toLowerCase() === "charging" };
+}
+
+/** Battery charge from PowerShell `Win32_Battery` output (`percent;BatteryStatus`). */
+export function parseWindowsBattery(output: string): HostBatteryReading | null {
+  const match = /^\s*(\d{1,3});\s*(\d{1,2})\s*$/m.exec(output);
+  if (!match) return null;
+  const percent = Number(match[1]);
+  if (percent > 100) return null;
+  return {
+    batteryPercent: percent,
+    isCharging: CHARGING_BATTERY_STATUSES.has(Number(match[2])),
+  };
+}
+
+// 2 AC not charging, 3 fully charged, 6-9 charging, 11 partially charged.
+const WINDOWS_BATTERY_COMMAND =
+  '$b = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; if ($null -ne $b) { Write-Output "$($b.EstimatedChargeRemaining);$($b.BatteryStatus)" }';
+
 function cgroupNumber(text: string, pattern: RegExp): number | null {
   const value = pattern.exec(text)?.[1];
   return value === undefined ? null : Number(value);
@@ -1019,6 +1066,69 @@ const make = Effect.fn("makeHostResources")(function* () {
     return { disk, disks };
   });
 
+  const readBattery = Effect.fn("HostResources.readBattery")(function* () {
+    if (platform === "darwin") {
+      const output = yield* spawner
+        .string(
+          ChildProcess.make("/usr/bin/pmset", ["-g", "batt"], {
+            stdin: "ignore",
+            stderr: "ignore",
+          }),
+        )
+        .pipe(
+          Effect.timeout("1 second"),
+          Effect.orElseSucceed(() => ""),
+        );
+      return parseDarwinBattery(output);
+    }
+    if (platform === "win32") {
+      const output = yield* spawner
+        .string(
+          ChildProcess.make(
+            windowsPowerShellPath(hostEnv),
+            ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_BATTERY_COMMAND],
+            { stdin: "ignore", stderr: "ignore" },
+          ),
+        )
+        .pipe(
+          Effect.timeout("10 seconds"),
+          Effect.orElseSucceed(() => ""),
+        );
+      return parseWindowsBattery(output);
+    }
+    if (platform === "linux") {
+      const entries = yield* fs
+        .readDirectory("/sys/class/power_supply")
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+      const readings: Array<HostBatteryReading> = [];
+      for (const entry of entries.toSorted()) {
+        const directory = `/sys/class/power_supply/${entry}`;
+        if ((yield* readFile(`${directory}/type`)).trim().toLowerCase() !== "battery") continue;
+        const reading = parseLinuxBattery(
+          yield* readFile(`${directory}/capacity`),
+          yield* readFile(`${directory}/status`),
+        );
+        if (reading !== null) readings.push(reading);
+      }
+      if (readings.length === 0) return null;
+      return {
+        batteryPercent: Math.round(
+          readings.reduce((total, reading) => total + reading.batteryPercent, 0) / readings.length,
+        ),
+        isCharging: readings.some((reading) => reading.isCharging),
+      } satisfies HostBatteryReading;
+    }
+    return null;
+  });
+
+  // Battery changes slowly, and a PowerShell cold start should not run on every sample.
+  const batteryCache = yield* Cache.makeWith((_key: "battery") => readBattery(), {
+    capacity: 1,
+    timeToLive: (exit) =>
+      Exit.isSuccess(exit) && exit.value !== null ? Duration.seconds(30) : Duration.seconds(10),
+  });
+  const lastBattery = yield* Ref.make<HostBatteryReading | null>(null);
+
   // File scans can fill memory.high with reclaimable cache. Only discount mild stalls
   // when both the host and the agents' working set have room.
   const agentsHaveMemoryHeadroom = Effect.fn("HostResources.agentsHaveMemoryHeadroom")(function* (
@@ -1262,6 +1372,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   });
 
   const sample = Effect.fn("HostResources.sample")(function* () {
+    const batteryFiber = yield* Cache.get(batteryCache, "battery").pipe(Effect.forkIn(scope));
     const cgroup = yield* serverCgroup;
     const previousCpu = yield* readServerCpu(cgroup);
     yield* Effect.sleep("200 millis");
@@ -1331,6 +1442,13 @@ const make = Effect.fn("makeHostResources")(function* () {
       );
     }
     const { disk, disks } = yield* sampleDisks;
+    const freshBattery = yield* Fiber.join(batteryFiber).pipe(
+      Effect.timeoutOption("1500 millis"),
+      Effect.map(Option.getOrElse(() => null)),
+    );
+    if (freshBattery !== null) yield* Ref.set(lastBattery, freshBattery);
+    // A timed-out refresh keeps the last reading instead of hiding the row for one poll.
+    const battery = freshBattery ?? (yield* Ref.get(lastBattery));
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -1340,6 +1458,9 @@ const make = Effect.fn("makeHostResources")(function* () {
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
       ...(disks.length > 0 ? { disks } : {}),
+      ...(battery === null
+        ? {}
+        : { batteryPercent: battery.batteryPercent, isCharging: battery.isCharging }),
     };
   });
 
