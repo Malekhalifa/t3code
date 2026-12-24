@@ -4845,6 +4845,7 @@ export default function ChatView(props: ChatViewProps) {
                     contextWindow: activeContextWindow,
                     subagents: projectedSubagents,
                   }}
+                  subagents={projectedSubagents}
                   taskList={detailsTaskList}
                 />
 
